@@ -1,0 +1,29 @@
+# --- Données (~1 Go, re-téléchargeables avec wikipedia/telecharger.py) ---
+wikipedia/data/*
+!wikipedia/data/spark-events/
+wikipedia/data/spark-events/*
+!wikipedia/data/spark-events/.gitkeep
+*.gz
+*.part
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- Spark / divers ---
+spark-warehouse/
+metastore_db/
+derby.log
+*.log
+
+# --- Secrets / environnement ---
+.env
+.env.*
+
+# --- Éditeurs / OS ---
+.vscode/
+.idea/
+.DS_Store
+~$*.docx

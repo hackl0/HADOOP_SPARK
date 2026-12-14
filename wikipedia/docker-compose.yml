@@ -1,0 +1,95 @@
+
+
+services:
+  spark-master:
+    image: apache/spark:3.5.1
+    container_name: crunch-spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+    ports:
+      - "7077:7077"
+      - "8080:8080"
+      - "4040:4040"
+    volumes:
+      - ./data:/work/data
+      - ./jobs:/work/jobs
+      - ./correction:/work/correction
+      - ./conf:/opt/spark/conf:ro
+
+  spark-worker-1:
+    image: apache/spark:3.5.1
+    container_name: crunch-spark-worker-1
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+             spark://spark-master:7077 --cores 2 --memory 2g
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+    depends_on:
+      - spark-master
+    volumes:
+      - ./data:/work/data
+      - ./jobs:/work/jobs
+      - ./correction:/work/correction
+      - ./conf:/opt/spark/conf:ro
+
+  spark-worker-2:
+    image: apache/spark:3.5.1
+    container_name: crunch-spark-worker-2
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker
+             spark://spark-master:7077 --cores 2 --memory 2g
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+    depends_on:
+      - spark-master
+    volumes:
+      - ./data:/work/data
+      - ./jobs:/work/jobs
+      - ./correction:/work/correction
+      - ./conf:/opt/spark/conf:ro
+
+  spark-history:
+    image: apache/spark:3.5.1
+    container_name: crunch-spark-history
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.history.HistoryServer
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      SPARK_HISTORY_OPTS: "-Dspark.history.fs.logDirectory=file:/work/data/spark-events"
+    ports:
+      - "18080:18080"
+    volumes:
+      - ./data:/work/data
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: crunch-prometheus
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+    ports:
+      - "9090:9090"
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: crunch-cadvisor
+    ports:
+      - "8085:8080"
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: crunch-grafana
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
