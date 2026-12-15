@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Météo temps réel : Kafka, Spark, HDFS</title>
+<script src="https://cdn.plot.ly/plotly-2.35.2.min.js"></script>
+<style>
+  :root { --fond:#f4f6f9; --carte:#fff; --texte:#1f2933; --doux:#616e7c; --bord:#e4e7eb; --accent:#2563eb;
+          --l0:#16a34a; --l1:#f59e0b; --l2:#dc2626; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--fond); color:var(--texte); }
+  header { background:#0f172a; color:#fff; padding:14px 24px; display:flex; align-items:baseline; gap:16px; flex-wrap:wrap; }
+  header h1 { font-size:20px; margin:0; font-weight:600; }
+  header span { color:#94a3b8; font-size:13px; }
+  nav { display:flex; gap:4px; padding:0 24px; background:#0f172a; }
+  nav button { background:none; border:0; color:#cbd5e1; padding:10px 16px; font-size:14px; cursor:pointer; border-bottom:3px solid transparent; }
+  nav button.actif { color:#fff; border-bottom-color:var(--accent); }
+  main { padding:20px 24px; max-width:1400px; margin:auto; }
+  section { display:none; } section.actif { display:block; }
+  .grille { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:12px; margin-bottom:16px; }
+  .deux { display:grid; grid-template-columns:1fr 1fr; gap:16px; } @media (max-width: 900px) { .deux { grid-template-columns:1fr; } }
+  .carte { background:var(--carte); border:1px solid var(--bord); border-radius:8px; padding:14px 16px; margin-bottom:16px; }
+  .carte h3 { margin:0 0 8px; font-size:15px; }
+  .kpi .ville { font-weight:600; } .kpi .pays { color:var(--doux); font-size:12px; }
+  .kpi .val { font-size:26px; font-weight:600; margin:6px 0 2px; } .kpi .sous { color:var(--doux); font-size:13px; }
+  .badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; color:#fff; margin-right:4px; }
+  .level_0 { background:var(--l0); } .level_1 { background:var(--l1); } .level_2 { background:var(--l2); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--bord); } th { color:var(--doux); font-weight:600; }
+  td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .info { color:var(--doux); font-size:13px; margin:0 0 12px; }
+  .erreur { color:var(--l2); font-size:13px; }
+  select { padding:6px 8px; font-size:14px; border-radius:6px; border:1px solid var(--bord); }
+  .graph { width:100%; height:360px; }
+</style>
+</head>
+<body>
+<header><h1>Météo temps réel et climatologie</h1><span id="statut">Kafka · Spark Structured Streaming · HDFS</span></header>
+<nav>
+  <button data-onglet="temps-reel" class="actif">Temps réel</button>
+  <button data-onglet="agregats">Agrégats (fenêtres)</button>
+  <button data-onglet="historique">Historique</button>
+  <button data-onglet="comparaison">Temps réel vs profil</button>
+  <button data-onglet="anomalies">Anomalies</button>
+</nav>
+<main>
+  <section id="temps-reel" class="actif">
+    <p class="info">Dernières mesures du topic <b>weather_transformed</b> (ex. 4), rafraîchies toutes les 15 s.</p>
+    <div id="kpis" class="grille"></div>
+    <div class="deux">
+      <div class="carte"><h3>Température</h3><div id="g-temp" class="graph"></div></div>
+      <div class="carte"><h3>Vitesse du vent</h3><div id="g-vent" class="graph"></div></div>
+    </div>
+    <div class="carte"><h3>Mesures par niveau d'alerte</h3><div id="g-niveaux" class="graph" style="height:300px"></div></div>
+  </section>
+
+  <section id="agregats">
+    <p class="info">Fenêtres glissantes calculées par Spark (ex. 5), topic <b>weather_aggregates</b>.</p>
+    <div class="carte"><h3>Température moyenne / min / max par fenêtre et par ville</h3><div id="g-ag-temp" class="graph"></div></div>
+    <div class="deux">
+      <div class="carte"><h3>Alertes level_1 / level_2 par type (dernières fenêtres)</h3><div id="t-ag-type"></div></div>
+      <div class="carte"><h3>Alertes par ville (dernières fenêtres)</h3><div id="t-ag-ville"></div></div>
+    </div>
+  </section>
+
+  <section id="historique">
+    <p class="info">Données HDFS : records de la décennie (ex. 10) et profil saisonnier enrichi (ex. 11 et 12).
+      Ville : <select id="choix-ville"></select></p>
+    <div id="records" class="grille"></div>
+    <div id="validation" class="info"></div>
+    <div class="deux">
+      <div class="carte"><h3>Profil saisonnier : température</h3><div id="g-prof-temp" class="graph"></div></div>
+      <div class="carte"><h3>Profil saisonnier : vent</h3><div id="g-prof-vent" class="graph"></div></div>
+    </div>
+    <div class="carte"><h3>Probabilité d'alerte (level_1 ou level_2) par mois</h3><div id="g-prof-alerte" class="graph" style="height:300px"></div></div>
+  </section>
+
+  <section id="comparaison">
+    <p class="info">Mesures temps réel comparées au profil historique du mois en cours (clé pays, ville, mois).
+      Ville : <select id="choix-ville-comp"></select></p>
+    <div class="deux">
+      <div class="carte"><h3>Température : mesures vs normale du mois (± 5 °C)</h3><div id="g-comp-temp" class="graph"></div></div>
+      <div class="carte"><h3>Vent : mesures vs seuil moyenne + 2 écarts-types</h3><div id="g-comp-vent" class="graph"></div></div>
+    </div>
+  </section>
+
+  <section id="anomalies">
+    <p class="info">Anomalies détectées en streaming (ex. 13), topic <b>weather_anomalies</b> (aussi dans HDFS).</p>
+    <div id="kpis-anom" class="grille"></div>
+    <div class="carte"><h3>Chronologie</h3><div id="g-anom" class="graph" style="height:320px"></div></div>
+    <div class="carte"><h3>Dernières anomalies</h3><div id="t-anom"></div></div>
+  </section>
+</main>
+
+<script>
+const MOIS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+const MISE_EN_PAGE = { margin:{l:50, r:20, t:10, b:40}, legend:{orientation:"h", y:-0.2}, hovermode:"closest" };
+const CONFIG = { responsive:true, displaylogo:false };
+let ongletActif = "temps-reel", villes = [], derniersTempsReel = [];
+
+async function api(chemin) {
+  const r = await fetch(chemin);
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.erreur || r.statusText);
+  return d;
+}
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const badge = n => n ? `<span class="badge ${esc(n)}">${esc(n)}</span>` : "";
+const fmt = (v, d=1) => v === null || v === undefined ? "-" : Number(v).toFixed(d);
+function tableau(lignes, colonnes) {
+  if (!lignes.length) return '<p class="info">Aucune donnée pour le moment.</p>';
+  return "<table><tr>" + colonnes.map(c => `<th>${esc(c[1])}</th>`).join("") + "</tr>" +
+    lignes.map(l => "<tr>" + colonnes.map(c => {
+      const v = c[2] ? c[2](l[c[0]], l) : esc(l[c[0]]);
+      return `<td class="${typeof l[c[0]] === "number" ? "num" : ""}">${v}</td>`;
+    }).join("") + "</tr>").join("") + "</table>";
+}
+function vide(id, message) {
+  Plotly.purge(id);
+  document.getElementById(id).innerHTML = `<p class="info">${esc(message)}</p>`;
+}
+function parVille(mesures) {
+  const g = {};
+  for (const m of mesures) (g[m.city || "inconnue"] ??= []).push(m);
+  for (const k in g) g[k].sort((a, b) => a.event_time.localeCompare(b.event_time));
+  return g;
+}
+function seuil(y, couleur, texte) {
+  return { type:"line", xref:"paper", x0:0, x1:1, y0:y, y1:y, line:{color:couleur, dash:"dash", width:1},
+           label:{text:texte, textposition:"end", font:{size:10, color:couleur}} };
+}
+
+// ---------- Temps réel ----------
+async function majTempsReel() {
+  const mesures = await api("/api/temps-reel?n=2000");
+  derniersTempsReel = mesures;
+  const g = parVille(mesures);
+  document.getElementById("kpis").innerHTML = Object.entries(g).map(([ville, l]) => {
+    const m = l[l.length - 1];
+    return `<div class="carte kpi"><div class="ville">${esc(ville)} <span class="pays">${esc(m.country || "")}</span></div>
+      <div class="val">${fmt(m.temperature)} °C</div>
+      <div class="sous">vent ${fmt(m.windspeed)} m/s · rafales ${fmt(m.wind_gusts)} m/s</div>
+      <div class="sous" style="margin-top:6px">vent ${badge(m.wind_alert_level)} chaleur ${badge(m.heat_alert_level)}</div>
+      <div class="sous">${esc(m.event_time)}${m.source === "simulation" ? " · simulation" : ""}</div></div>`;
+  }).join("") || '<p class="info">Aucune mesure : lancer current_weather.py et ex04_transform.py.</p>';
+  if (!mesures.length) { vide("g-temp", "Aucune mesure"); vide("g-vent", "Aucune mesure"); vide("g-niveaux", "Aucune mesure"); return; }
+  const traces = champ => Object.entries(g).map(([v, l]) => ({ x:l.map(m => m.event_time), y:l.map(m => m[champ]),
+    name:v, mode:"lines+markers", marker:{size:4} }));
+  Plotly.react("g-temp", traces("temperature"), {...MISE_EN_PAGE, yaxis:{title:"°C"},
+    shapes:[seuil(25, "#f59e0b", "level_1"), seuil(35, "#dc2626", "level_2")]}, CONFIG);
+  Plotly.react("g-vent", traces("windspeed"), {...MISE_EN_PAGE, yaxis:{title:"m/s"},
+    shapes:[seuil(10, "#f59e0b", "level_1"), seuil(20, "#dc2626", "level_2")]}, CONFIG);
+  const niveaux = ["level_0", "level_1", "level_2"], couleurs = ["#16a34a", "#f59e0b", "#dc2626"];
+  const compte = (champ, n) => mesures.filter(m => m[champ] === n).length;
+  Plotly.react("g-niveaux", niveaux.map((n, i) => ({ type:"bar", name:n, marker:{color:couleurs[i]},
+    x:["Vent", "Chaleur"], y:[compte("wind_alert_level", n), compte("heat_alert_level", n)],
+    text:[compte("wind_alert_level", n), compte("heat_alert_level", n)], textposition:"auto" })),
+    {...MISE_EN_PAGE, barmode:"group", yaxis:{title:"mesures"}}, CONFIG);
+}
+
+// ---------- Agrégats (ex. 5) ----------
+async function majAgregats() {
+  const ag = await api("/api/agregats?n=3000");
+  const derniere = {};                      // dernière version de chaque (métrique, fenêtre, clé)
+  for (const a of ag) derniere[[a.metrique, a.window_start, a.city, a.country, a.type_alerte, a.niveau].join("|")] = a;
+  const liste = Object.values(derniere);
+  const temp = liste.filter(a => a.metrique === "temperature_par_ville");
+  if (temp.length) {
+    const g = {};
+    for (const a of temp) (g[a.city] ??= []).push(a);
+    Plotly.react("g-ag-temp", Object.entries(g).map(([v, l]) => {
+      l.sort((a, b) => a.window_start.localeCompare(b.window_start));
+      return { x:l.map(a => a.window_start), y:l.map(a => a.temp_moyenne), name:v, mode:"lines+markers",
+        error_y:{type:"data", symmetric:false, array:l.map(a => a.temp_max - a.temp_moyenne),
+                 arrayminus:l.map(a => a.temp_moyenne - a.temp_min), thickness:1} };
+    }), {...MISE_EN_PAGE, yaxis:{title:"°C"}, xaxis:{title:"début de fenêtre"}}, CONFIG);
+  } else vide("g-ag-temp", "Aucun agrégat : lancer ex05_aggregates.py.");
+  const recents = (m, n) => liste.filter(a => a.metrique === m)
+    .sort((a, b) => b.window_start.localeCompare(a.window_start)).slice(0, n);
+  document.getElementById("t-ag-type").innerHTML = tableau(recents("alertes_par_type", 20),
+    [["window_start", "fenêtre"], ["type_alerte", "type"], ["niveau", "niveau", badge], ["nb_alertes", "alertes"]]);
+  document.getElementById("t-ag-ville").innerHTML = tableau(recents("alertes_par_ville", 20),
+    [["window_start", "fenêtre"], ["country", "pays"], ["city", "ville"], ["nb_alertes", "alertes"]]);
+}
+
+// ---------- Historique (ex. 10, 11, 12) ----------
+async function chargerVilles() {
+  villes = (await api("/api/villes")).filter(v => v.datasets.includes("seasonal_profile_enriched") || v.datasets.includes("weather_records"));
+  for (const id of ["choix-ville", "choix-ville-comp"]) {
+    const s = document.getElementById(id), courant = s.value;
+    s.innerHTML = villes.map(v => `<option value="${esc(v.country_dir)}|${esc(v.city_dir)}">${esc(v.city_dir)} (${esc(v.country_dir)})</option>`).join("")
+      || "<option>aucune ville historisée</option>";
+    if (courant) s.value = courant;
+  }
+}
+async function historiqueVille(valeur) {
+  const [pays, ville] = valeur.split("|");
+  return api(`/api/historique?country_dir=${encodeURIComponent(pays)}&city_dir=${encodeURIComponent(ville)}`);
+}
+async function majHistorique() {
+  if (!villes.length) await chargerVilles();
+  const choix = document.getElementById("choix-ville").value;
+  if (!choix || !choix.includes("|")) { document.getElementById("records").innerHTML = '<p class="info">Aucune ville historisée : lancer les ex. 9 à 12.</p>'; return; }
+  const h = await historiqueVille(choix);
+  const r = h.records?.records;
+  document.getElementById("records").innerHTML = r ? [
+    ["Jour le plus chaud", `${fmt(r.hottest_day.temperature_max_c)} °C`, r.hottest_day.date],
+    ["Jour le plus froid", `${fmt(r.coldest_day.temperature_min_c)} °C`, r.coldest_day.date],
+    ["Rafale la plus forte", `${fmt(r.strongest_gust.gust_ms)} m/s`, `${fmt(r.strongest_gust.gust_kmh, 0)} km/h · ${r.strongest_gust.time}`],
+    ["Période la plus pluvieuse", `${fmt(r.rainiest_period.precipitation_mm)} mm`, `${r.rainiest_period.days} jours : ${r.rainiest_period.start} → ${r.rainiest_period.end}`],
+    ["Jour le plus pluvieux", `${fmt(r.rainiest_day.precipitation_mm)} mm`, r.rainiest_day.date],
+    ["Mois le plus pluvieux", `${fmt(r.rainiest_month.precipitation_mm)} mm`, r.rainiest_month.month],
+  ].map(([t, v, s]) => `<div class="carte kpi"><div class="pays">${t}</div><div class="val">${esc(v)}</div><div class="sous">${esc(s)}</div></div>`).join("")
+    : '<p class="info">Records absents (ex. 10).</p>';
+  const p = h.profile;
+  if (!p) { ["g-prof-temp", "g-prof-vent", "g-prof-alerte"].forEach(id => vide(id, "Profil absent (ex. 11 et 12).")); return; }
+  const v = p.validation;
+  document.getElementById("validation").innerHTML = `Profil ${esc(p.period_start)} → ${esc(p.period_end)} (version ${esc(p.reference_year)}) ·
+    12 mois : <b>${v.complete_12_months ? "complets" : "incomplets " + esc(v.missing_months.join(", "))}</b> ·
+    valeurs vides : ${v.missing_profile_values.length} · heures hors bornes : ${v.unrealistic_hourly_values.temperature + v.unrealistic_hourly_values.windspeed}`;
+  const m = p.months, x = m.map(e => MOIS[e.month - 1]);
+  Plotly.react("g-prof-temp", [
+    { x, y:m.map(e => e.temp_max), name:"max", mode:"lines", line:{color:"#fca5a5", dash:"dot"} },
+    { x, y:m.map(e => e.temp_q75), name:"Q75", mode:"lines", line:{width:0}, showlegend:false },
+    { x, y:m.map(e => e.temp_q25), name:"Q25 – Q75", mode:"lines", fill:"tonexty", fillcolor:"rgba(37,99,235,0.15)", line:{width:0} },
+    { x, y:m.map(e => e.temp_mean), name:"moyenne", mode:"lines+markers", line:{color:"#2563eb", width:3} },
+    { x, y:m.map(e => e.temp_median), name:"médiane", mode:"lines", line:{color:"#1e3a8a", dash:"dash"} },
+    { x, y:m.map(e => e.temp_min), name:"min", mode:"lines", line:{color:"#93c5fd", dash:"dot"} },
+  ], {...MISE_EN_PAGE, yaxis:{title:"°C"}}, CONFIG);
+  Plotly.react("g-prof-vent", [
+    { x, y:m.map(e => e.wind_mean), name:"moyenne ± écart-type", mode:"lines+markers", line:{color:"#0891b2", width:3},
+      error_y:{type:"data", array:m.map(e => e.wind_std), thickness:1} },
+    { x, y:m.map(e => e.wind_q75), name:"Q75", mode:"lines", line:{color:"#67e8f9", dash:"dash"} },
+    { x, y:m.map(e => e.wind_max), name:"max", mode:"lines", line:{color:"#164e63", dash:"dot"} },
+  ], {...MISE_EN_PAGE, yaxis:{title:"m/s"}}, CONFIG);
+  Plotly.react("g-prof-alerte", [
+    { type:"bar", x, y:m.map(e => 100 * e.heat_alert_probability), name:"chaleur", marker:{color:"#dc2626"} },
+    { type:"bar", x, y:m.map(e => 100 * e.wind_alert_probability), name:"vent", marker:{color:"#2563eb"} },
+    { type:"scatter", x, y:m.map(e => 100 * e.alert_probability), name:"vent ou chaleur", mode:"lines+markers", line:{color:"#111827"} },
+  ], {...MISE_EN_PAGE, barmode:"group", yaxis:{title:"% des heures"}}, CONFIG);
+}
+
+// ---------- Comparaison temps réel / profil ----------
+async function majComparaison() {
+  if (!villes.length) await chargerVilles();
+  const choix = document.getElementById("choix-ville-comp").value;
+  if (!choix || !choix.includes("|")) { vide("g-comp-temp", "Aucune ville historisée."); vide("g-comp-vent", ""); return; }
+  const [h, mesures] = await Promise.all([historiqueVille(choix), api("/api/temps-reel?n=2000")]);
+  const p = h.profile;
+  if (!p) { vide("g-comp-temp", "Profil absent."); vide("g-comp-vent", ""); return; }
+  const l = mesures.filter(m => m.city === p.city && m.country === p.country).sort((a, b) => a.event_time.localeCompare(b.event_time));
+  if (!l.length) { vide("g-comp-temp", `Aucune mesure temps réel pour ${p.city}.`); vide("g-comp-vent", ""); return; }
+  const ref = p.months.find(e => e.month === new Date(l[l.length - 1].event_time).getUTCMonth() + 1);
+  const x = l.map(m => m.event_time), bord = [x[0], x[x.length - 1]];
+  Plotly.react("g-comp-temp", [
+    { x:bord, y:[ref.temp_mean + 5, ref.temp_mean + 5], mode:"lines", line:{width:0}, showlegend:false },
+    { x:bord, y:[ref.temp_mean - 5, ref.temp_mean - 5], mode:"lines", fill:"tonexty", fillcolor:"rgba(22,163,74,0.12)", line:{width:0}, name:"normale ± 5 °C" },
+    { x:bord, y:[ref.temp_mean, ref.temp_mean], mode:"lines", line:{color:"#16a34a", dash:"dash"}, name:`moyenne ${MOIS[ref.month - 1]} (${fmt(ref.temp_mean)} °C)` },
+    { x, y:l.map(m => m.temperature), mode:"lines+markers", name:"mesures", line:{color:"#2563eb"},
+      marker:{color:l.map(m => Math.abs(m.temperature - ref.temp_mean) > 5 ? "#dc2626" : "#2563eb"), size:7} },
+  ], {...MISE_EN_PAGE, yaxis:{title:"°C"}}, CONFIG);
+  const seuilVent = ref.wind_mean + 2 * ref.wind_std;
+  Plotly.react("g-comp-vent", [
+    { x:bord, y:[ref.wind_mean, ref.wind_mean], mode:"lines", line:{color:"#16a34a", dash:"dash"}, name:`moyenne (${fmt(ref.wind_mean)} m/s)` },
+    { x:bord, y:[seuilVent, seuilVent], mode:"lines", line:{color:"#dc2626", dash:"dot"}, name:`seuil anomalie (${fmt(seuilVent)} m/s)` },
+    { x, y:l.map(m => m.windspeed), mode:"lines+markers", name:"mesures", line:{color:"#0891b2"},
+      marker:{color:l.map(m => m.windspeed > seuilVent ? "#dc2626" : "#0891b2"), size:7} },
+  ], {...MISE_EN_PAGE, yaxis:{title:"m/s"}}, CONFIG);
+}
+
+// ---------- Anomalies (ex. 13) ----------
+async function majAnomalies() {
+  const a = (await api("/api/anomalies?n=2000")).sort((x, y) => y.event_time.localeCompare(x.event_time));
+  const types = {};
+  for (const e of a) types[e.anomaly_type] = (types[e.anomaly_type] || 0) + 1;
+  document.getElementById("kpis-anom").innerHTML = Object.entries(types).map(([t, n]) =>
+    `<div class="carte kpi"><div class="pays">${esc(t)}</div><div class="val">${n}</div></div>`).join("")
+    || '<p class="info">Aucune anomalie : lancer ex13_anomalies.py (et éventuellement simulate_weather.py).</p>';
+  if (a.length) {
+    const g = {};
+    for (const e of a) (g[e.anomaly_type] ??= []).push(e);
+    Plotly.react("g-anom", Object.entries(g).map(([t, l]) => ({ x:l.map(e => e.event_time), y:l.map(e => e.city),
+      name:t, mode:"markers", marker:{size:9},
+      text:l.map(e => `${e.variable} : ${fmt(e.observed_value, 2)} (attendu ${fmt(e.expected_value, 2)})`) })),
+      {...MISE_EN_PAGE, yaxis:{type:"category"}}, CONFIG);
+  } else vide("g-anom", "Aucune anomalie.");
+  document.getElementById("t-anom").innerHTML = tableau(a.slice(0, 100), [
+    ["event_time", "instant (UTC)"], ["country", "pays"], ["city", "ville"], ["variable", "variable"],
+    ["anomaly_type", "type"], ["observed_value", "observé", v => fmt(v, 2)], ["expected_value", "attendu", v => fmt(v, 2)],
+    ["threshold", "seuil", v => fmt(v, 2)], ["source", "source"]]);
+}
+
+const MAJ = { "temps-reel":majTempsReel, "agregats":majAgregats, "historique":majHistorique,
+              "comparaison":majComparaison, "anomalies":majAnomalies };
+async function rafraichir() {
+  try { await MAJ[ongletActif](); document.getElementById("statut").textContent = "Mis à jour à " + new Date().toLocaleTimeString("fr-FR"); }
+  catch (e) { document.getElementById("statut").innerHTML = `<span class="erreur">Erreur : ${esc(e.message)}</span>`; }
+}
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("nav button, section").forEach(e => e.classList.remove("actif"));
+  b.classList.add("actif"); ongletActif = b.dataset.onglet;
+  document.getElementById(ongletActif).classList.add("actif");
+  rafraichir();
+});
+document.getElementById("choix-ville").onchange = rafraichir;
+document.getElementById("choix-ville-comp").onchange = rafraichir;
+rafraichir();
+setInterval(() => { if (["temps-reel", "agregats", "anomalies", "comparaison"].includes(ongletActif)) rafraichir(); }, 15000);
+</script>
+</body>
+</html>
